@@ -76,6 +76,7 @@ class QwState:
     """use class to store global states"""
     pageralerts: list
     alerted: bool = False
+    acceptwarn: bool = False
     enablecolor: bool = True
     magalert: float = 666.666
     localtime: bool = True
@@ -85,6 +86,14 @@ class QwState:
     timeformat: str = DEFAULT_TIME_FORMAT
 
 # functions
+def confirmation_prompt(prompt):
+    """confirm yes/no prompt"""
+    try:
+        response = input(f"{prompt} (y/n): ").lower().strip()
+    except:
+        return False
+    return response in ['y', 'yes']
+
 def get_color(color):
     """conditionally returns an earthquake color"""
     if QwState.enablecolor:
@@ -127,6 +136,8 @@ def init_args(parser):
     parser.add_argument('--color', help='control color output (default: True)',\
             type=bool, action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--version', action='version', version=f'%(prog)s {VERSION}')
+    parser.add_argument('--accept-warning', help='accept/suppress all warning prompts (default:\
+            False)', action='store_true', default=False)
 
     group = parser.add_mutually_exclusive_group()
     for unit in UNITS:
@@ -195,8 +206,19 @@ def print_table(url, follow):
     earthquakes = req.json()
     currenttime = datetime.now() if QwState.localtime else datetime.now(timezone.utc)
     quakelist = list(map(get_earthquake, earthquakes['features']))
-    tz_name = time.localtime().tm_zone if QwState.localtime else str(currenttime.tzinfo)
+    tz_name = str(time.localtime().tm_zone) if QwState.localtime else str(currenttime.tzinfo)
     quakeheaders = (f"Time ({tz_name})", 'Mag', 'Location', 'PAGER', 'More info')
+    events_found = len(quakelist)
+
+    if events_found >= 50 and not QwState.acceptwarn:
+        if confirmation_prompt(f"""Warning, {events_found} is greater than 50.
+The --accept-warning argument can be used to bypass this prompt.
+Continue?"""):
+            QwState.acceptwarn = True
+            print("Continuing...")
+        else:
+            print("Aborting...")
+            sys.exit(1)
 
     if not follow:
         os.system('clear')
@@ -207,7 +229,7 @@ def print_table(url, follow):
 
     print(f'{earthquakes['metadata']['title']}{refreshstr}')
     print(f'Current Time ({tz_name}): {currenttime.strftime(QwState.timeformat)}')
-    print(f'Events found: {len(quakelist)}')
+    print(f'Events found: {events_found}')
 
     if not follow:
         print(tabulate(quakelist, headers=quakeheaders, floatfmt='.1f'))
@@ -258,17 +280,40 @@ def select_site(args):
     for unit in UNITS:
         for mag in MAGS:
             if getattr(args, f'{unit}{mag}', True):
+                if (unit == "day" and mag == 10) or\
+                    unit in ("week", "month") and not QwState.acceptwarn:
+                    # warn about results
+                    if confirmation_prompt(f"""Warning, magnitude >= {mag} results for the\
+ {unit} can number in the hundreds.
+The --accept-warning argument can be used to bypass this prompt.
+Continue?"""):
+                        QwState.acceptwarn = True
+                        print("Continuing...")
+                    else:
+                        print("Aborting...")
+                        sys.exit(1)
                 site = urls[f'{unit}{mag}']
         if getattr(args, f'{unit}', True):
             site = urls[f'significant_{unit}']
         if getattr(args, f'{unit}_all', True):
+            if unit in ("day", "week", "month") and not QwState.acceptwarn:
+                # warn about results
+                if confirmation_prompt(f"""Warning, all results for the {unit} can number in\
+ the hundreds.
+The --accept-warning argument can be used to bypass this prompt.
+Continue?"""):
+                    QwState.acceptwarn = True
+                    print("Continuing...")
+                else:
+                    print("Aborting...")
+                    sys.exit(1)
             site = urls[f'all_{unit}']
     return site
 
 def validate_time_format(timefmt):
     """test a strptime string format"""
-    timestr = datetime.now().strftime(timefmt)
     try:
+        timestr = datetime.now().strftime(timefmt)
         datetime.strptime(timestr, timefmt)
         return True
     except ValueError:
@@ -283,6 +328,7 @@ def main():
 
     QwState.pageralerts = []
     args = init_args(parser)
+    QwState.acceptwarn = args.accept_warning
     site = select_site(args)
     process_args(parser, args)
 
