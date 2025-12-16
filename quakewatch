@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 
-"""
+'''
 This program displays a list of recent earthquakes.
 Parses GeoJSON API Endpoint from https://earthquake.usgs.gov
 and displays the result as optional color coded list in the terminal.
@@ -12,12 +12,14 @@ no response needed -> green,
 local/regional     -> yellow,
 national           -> orange,
 international      -> red
-"""
+'''
 
 import argparse
-import dataclasses
+from dataclasses import dataclass
 import errno
 import os
+import shlex
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -28,7 +30,7 @@ from tabulate import tabulate
 tabulate.WIDE_CHARS_MODE = False
 
 # constants
-VERSION = '2.0'
+VERSION = '3.0'
 DESCRIPTION = '''
 Monitor recent earthquakes reported by USGS at https://earthquake.usgs.gov.
 If no arguments are specified, the significant earthquakes for the day (--day)
@@ -71,13 +73,18 @@ MAGS = (45, 25, 10)
 DEFAULT_TIME_FORMAT = '%Y-%m-%d %H:%M:%S'
 
 # classes
-@dataclasses.dataclass
+@dataclass
+# this is a basic script, we can tolerate a few too many attributes
+# pylint: disable=too-many-instance-attributes
 class QwState:
-    """use class to store global states"""
+    '''use class to store global states'''
+    alarm: list
     pageralerts: list
+    progname: str
     alerted: bool = False
     acceptwarn: bool = False
     enablecolor: bool = True
+    geolink: bool = False
     magalert: float = 666.666
     localtime: bool = True
     refresh: int = 60
@@ -87,22 +94,107 @@ class QwState:
 
 # functions
 def confirmation_prompt(prompt):
-    """confirm yes/no prompt"""
+    '''confirm yes/no prompt'''
     try:
-        response = input(f"{prompt} (y/n): ").lower().strip()
-    except:
+        response = input(f'{prompt} (y/n): ').lower().strip()
+    except KeyboardInterrupt:
+        print()
         return False
     return response in ['y', 'yes']
 
+def convert_magnitude(magnitude, magstr):
+    '''convert magnitude into desired printable strings'''
+    if magnitude >= 8.5:
+        result = f'{get_color('mag8')}{magstr}{get_color('reset')}'
+    elif magnitude >= 7.5:
+        result = f'{get_color('mag7')}{magstr}{get_color('reset')}'
+    elif magnitude >= 6.5:
+        result = f'{get_color('mag6')}{magstr}{get_color('reset')}'
+    elif magnitude >= 5.5:
+        result = f'{get_color('mag5')}{magstr}{get_color('reset')}'
+    elif magnitude >= 4.5:
+        result = f'{get_color('mag4')}{magstr}{get_color('reset')}'
+    elif magnitude >= 3.5:
+        result = f'{get_color('mag3')}{magstr}{get_color('reset')}'
+    elif magnitude >= 2.5:
+        result = f'{get_color('mag2')}{magstr}{get_color('reset')}'
+    elif magnitude >= 1.5:
+        result = f'{get_color('mag1')}{magstr}{get_color('reset')}'
+    else:
+        result = magstr
+    return result
+
+def convert_seconds_to_hr(seconds):
+    '''convert seconds to human readable output'''
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    secs = seconds % 60
+
+    parts = []
+    if hours > 0:
+        parts.append(f'{hours}h')
+    if minutes > 0:
+        parts.append(f'{minutes}m')
+    if secs > 0 or len(parts) == 0:
+        parts.append(f'{secs}s')
+
+    return ' '.join(parts)
+
 def get_color(color):
-    """conditionally returns an earthquake color"""
+    '''conditionally returns an earthquake color'''
     if QwState.enablecolor:
         return QUAKECOLORS[color]
     return ''
 
+def get_earthquake(feature):
+    '''returns a list of properties for one earthquake'''
+    properties = feature['properties']
+    geometry = feature['geometry']
+
+    # time is given in milliseconds since epoch
+    utctime = datetime.fromtimestamp(properties['time'] / 1000, timezone.utc)
+    localtime = utctime.astimezone()
+    timestamp = localtime if QwState.localtime else utctime
+
+    # colorize magnitude
+    magnitude = properties['mag']
+    magstr = f'{magnitude:0.2f}'
+
+    # send alarm based on magnitude
+    if magnitude >= QwState.magalert and QwState.alerted is False:
+        if len(QwState.alarm) >= 1:
+            run_custom_alarm()
+        else:
+            print('\a', end='')
+        QwState.alerted = True # page only once per refresh
+
+    magnitudestr = convert_magnitude(magnitude, magstr)
+
+    # alert property is the PAGER status
+    alertprop = properties['alert']
+    if isinstance(alertprop, str) and alertprop.lower() in PAGERS:
+        alert = f'{get_color(alertprop)}{alertprop.upper()}{get_color('reset')}'
+        if alertprop.lower() in QwState.pageralerts and QwState.alerted is False:
+            if len(QwState.alarm) >= 1:
+                run_custom_alarm()
+            else:
+                print('\a', end='')
+            QwState.alerted = True
+    else:
+        alert = '-'
+
+    results = [timestamp.strftime(QwState.timeformat), magnitudestr, properties['place'],
+            alert, properties['url']]
+
+    if QwState.geolink:
+        coordinates = geometry['coordinates']
+        results.append(f'geo:{coordinates[1]},{coordinates[0]},{coordinates[2]}')
+
+    return results
+
 def get_sites():
     # available API endpoints
-    """generate site URLs"""
+    '''generate site URLs'''
     # URLs
     url = {}
     for unit in UNITS:
@@ -116,17 +208,23 @@ def get_sites():
     return url
 
 def init_args(parser):
-    """initialize arguments"""
-    parser.add_argument('-p', '--pager', help=f'enable audible terminal bell for desired pager,\
-            valid pagers are {PAGERS}', type=str, nargs='+')
-    parser.add_argument('-m', '--magnitude', help='enable audible terminal bell for specified\
-            magnitude threshold, value >= mag will trigger the bell', type=float)
+    '''initialize arguments'''
+    parser.add_argument('-a', '--alarm', help='set a custom alarm command, this disables\
+            the terminal bell alarm, for example using the sox utility: "play -q\
+            ~/Audio/quake-alarm.wav"', type=str)
+    parser.add_argument('-p', '--pager', help=f'enable audible alarm (defaults to terminal bell)\
+            for desired pager, valid pagers are {PAGERS}', type=str, nargs='+')
+    parser.add_argument('-m', '--magnitude', help='enable audible alarm (defaults to terminal bell)\
+            for specified magnitude threshold, value >= mag will trigger the alarm', type=float)
     parser.add_argument('-f', '--follow', help='enable follow mode like tail, (default: False)',\
+            action='store_true')
+    parser.add_argument('-g', '--geo-link', help='enable geo:// link column, (default: False)',\
             action='store_true')
     parser.add_argument('-l', '--localtime', help=f'display timestamps in local timezone, (default:\
             {QwState.localtime})', action='store_true')
-    parser.add_argument('-r', '--refresh', help=f'set the API request refresh rate in seconds,\
-            minimum 60 (default: {QwState.refresh})', type=int, nargs=1)
+    parser.add_argument('-r', '--refresh', help=f'set the API request refresh rate in optional time\
+            unit, omitted unit presumes "s" (seconds); minimum 60s, maximum 24h (default:\
+            {QwState.refresh}s)', type=str)
     parser.add_argument('-ro', '--run-once', help='disable watch and run a single loop (default:\
             False)', action='store_true', default=False)
     parser.add_argument('-t', '--timeout', help=f'set the API request timeout value in seconds,\
@@ -150,74 +248,35 @@ def init_args(parser):
                 last {unit}', action='store_true')
     return parser.parse_args()
 
-def get_earthquake(feature):
-    """returns a list of properties for one earthquake"""
-    properties = feature['properties']
-
-    # time is given in milliseconds since epoch
-    utctime = datetime.fromtimestamp(properties['time'] / 1000, timezone.utc)
-    localtime = utctime.astimezone()
-    timestamp = localtime if QwState.localtime else utctime
-
-    # colorize magnitude
-    magnitude = properties['mag']
-    magstr = f'{magnitude:0.2f}'
-
-    # send terminal bell based on magnitude
-    if magnitude >= QwState.magalert and QwState.alerted is False:
-        print('\a', end='')
-        QwState.alerted = True # page only once per refresh
-
-    if magnitude >= 8.5:
-        magnitude = f'{get_color('mag8')}{magstr}{get_color('reset')}'
-    elif magnitude >= 7.5:
-        magnitude = f'{get_color('mag7')}{magstr}{get_color('reset')}'
-    elif magnitude >= 6.5:
-        magnitude = f'{get_color('mag6')}{magstr}{get_color('reset')}'
-    elif magnitude >= 5.5:
-        magnitude = f'{get_color('mag5')}{magstr}{get_color('reset')}'
-    elif magnitude >= 4.5:
-        magnitude = f'{get_color('mag4')}{magstr}{get_color('reset')}'
-    elif magnitude >= 3.5:
-        magnitude = f'{get_color('mag3')}{magstr}{get_color('reset')}'
-    elif magnitude >= 2.5:
-        magnitude = f'{get_color('mag2')}{magstr}{get_color('reset')}'
-    elif magnitude >= 1.5:
-        magnitude = f'{get_color('mag1')}{magstr}{get_color('reset')}'
-    else:
-        magnitude = magstr
-
-    # alert property is the PAGER status
-    alertprop = properties['alert']
-    if isinstance(alertprop, str) and alertprop.lower() in PAGERS:
-        alert = f'{get_color(alertprop)}{alertprop.upper()}{get_color('reset')}'
-        if alertprop.lower() in QwState.pageralerts and QwState.alerted is False:
-            print('\a', end='')
-            QwState.alerted = True
-    else:
-        alert = '-'
-
-    return [timestamp.strftime(QwState.timeformat), magnitude, properties['place'],
-            alert, properties['url']]
-
 def print_table(url, follow):
-    """prints the table of all earthquakes"""
-    req = requests.get(url, timeout=QwState.timeout)
+    '''prints the table of all earthquakes'''
+    try:
+        req = requests.get(url, timeout=QwState.timeout)
+    # broad except is the intention here
+    # pylint: disable=broad-exception-caught
+    except Exception as e:
+        print(f'{QwState.progname}: error: {e}', file=sys.stderr)
+        sys.exit(1)
     earthquakes = req.json()
     currenttime = datetime.now() if QwState.localtime else datetime.now(timezone.utc)
     quakelist = list(map(get_earthquake, earthquakes['features']))
     tz_name = str(time.localtime().tm_zone) if QwState.localtime else str(currenttime.tzinfo)
-    quakeheaders = (f"Time ({tz_name})", 'Mag', 'Location', 'PAGER', 'More info')
+    quakeheaders = [f'Time ({tz_name})', 'Mag', 'Location', 'PAGER', 'More info']
+    if QwState.geolink:
+        quakeheaders.append('Geo link')
     events_found = len(quakelist)
 
     if events_found >= 50 and not QwState.acceptwarn:
-        if confirmation_prompt(f"""Warning, {events_found} is greater than 50.
+        if confirmation_prompt(f'''Warning, {events_found} is greater than 50.
+
 The --accept-warning argument can be used to bypass this prompt.
-Continue?"""):
+Choosing yes here will suppress subsequent warnings.
+
+Continue?'''):
             QwState.acceptwarn = True
-            print("Continuing...")
+            print('Continuing...')
         else:
-            print("Aborting...")
+            print('Aborting...')
             sys.exit(1)
 
     if not follow:
@@ -225,7 +284,7 @@ Continue?"""):
 
     refreshstr = ''
     if not QwState.runonce:
-        refreshstr = f', refreshing every {QwState.refresh}s'
+        refreshstr = f', refreshing every {convert_seconds_to_hr(QwState.refresh)}'
 
     print(f'{earthquakes['metadata']['title']}{refreshstr}')
     print(f'Current Time ({tz_name}): {currenttime.strftime(QwState.timeformat)}')
@@ -238,80 +297,156 @@ Continue?"""):
         for x in quakelist:
             print(' | '.join(x))
 
-def process_args(parser, args):
-    """process arguments"""
+def parse_arg_to_seconds(arg):
+    '''parse argument time string to seconds'''
+
+    if len(arg) < 2:
+        raise ValueError('invalid argument, {number} or {number}{unit} required')
+
+    # extract
+    unit = 's'
+    if not arg[-1].isdigit():
+        unit = arg[-1]
+        value = float(arg[:-1])
+    else:
+        value = float(arg)
+
+    # convert
+    if unit == 's':
+        result = int(value)
+    elif unit == 'm':
+        result = int(value * 60)
+    elif unit == 'h':
+        result = int(value * 3600)
+    else:
+        raise ValueError('invalid argument unit, use "s" for seconds, "m" for\
+ minutes, or "h" for hours')
+
+    # ensure minimum
+    if result < QwState.refresh:
+        raise ValueError(f'requires minimum value "{QwState.refresh}(s)" not:\
+ "{arg}"')
+
+    # ensure maximum
+    if result > 86400:
+        raise ValueError('invalid duration, greater than 24 hours')
+
+    return result
+
+def process_args(args):
+    # we only process args once...
+    # pylint: disable=too-many-branches
+    '''process arguments'''
+    if isinstance(args.alarm, str):
+        if args.alarm != '':
+            try:
+                QwState.alarm = shlex.split(args.alarm)
+            except ValueError as e:
+                print(f'{QwState.progname}: error parsing argument -a/--alarm command:\
+                        {e}', file=sys.stderr)
+                sys.exit(1)
+        else:
+            print(f'{QwState.progname}: error: argument -a/--alarm requires an input string',\
+                    file=sys.stderr)
+            sys.exit(1)
     if isinstance(args.pager, list):
         for pager in args.pager:
             if not pager in PAGERS:
-                print(f"{parser.prog}: error: argument -p/--pager: requires input of {PAGERS} not:\
- '{pager}'", file=sys.stderr)
+                print(f'{QwState.progname}: error: argument -p/--pager: requires input of {PAGERS}\
+ not: "{pager}"', file=sys.stderr)
                 sys.exit(1)
         QwState.pageralerts = args.pager
     if args.refresh:
         if args.run_once:
-            print(f"{parser.prog}: error: arguments -r/--refresh and -ro/--run-once cannot be used\
- simultaneously", file=sys.stderr)
+            print(f'{QwState.progname}: error: arguments -r/--refresh and -ro/--run-once cannot be\
+ used simultaneously', file=sys.stderr)
             sys.exit(1)
-        if args.refresh[0] > QwState.refresh:
-            QwState.refresh = args.refresh[0]
-        elif not args.refresh[0] == QwState.refresh:
-            print(f"{parser.prog}: error: argument -r/--refresh: requires minimum value\
- '{QwState.refresh}' not: '{args.refresh[0]}'", file=sys.stderr)
+        try:
+            refresh = parse_arg_to_seconds(args.refresh)
+            QwState.refresh = refresh
+        except ValueError as e:
+            print(f'{QwState.progname}: error: argument -r/--refresh: {e}', file=sys.stderr)
             sys.exit(1)
     if args.timeout:
         if args.timeout[0] > QwState.timeout:
             QwState.timeout = args.timeout[0]
         elif not args.timeout[0] == QwState.timeout:
-            print(f"{parser.prog}: error: argument -t/--timeout: requires minimum value\
- '{QwState.timeout}' not: '{args.timeout[0]}'", file=sys.stderr)
+            print(f'{QwState.progname}: error: argument -t/--timeout: requires minimum value\
+ "{QwState.timeout}" not: "{args.timeout[0]}"', file=sys.stderr)
             sys.exit(1)
     if args.time_format:
         if validate_time_format(args.time_format):
             QwState.timeformat = args.time_format
         else:
-            print(f"{parser.prog}: error: argument --time-format: requires strftime format\
- like '{DEFAULT_TIME_FORMAT}' not: '{args.time_format}'", file=sys.stderr)
+            print(f'{QwState.progname}: error: argument --time-format: requires strftime format\
+ like "{DEFAULT_TIME_FORMAT}" not: "{args.time_format}"', file=sys.stderr)
             sys.exit(1)
 
 def select_site(args):
-    """parse args to select a site"""
+    '''parse args to select a site'''
     urls = get_sites()
     site = urls['significant_day']
     for unit in UNITS:
         for mag in MAGS:
             if getattr(args, f'{unit}{mag}', True):
-                if (unit == "day" and mag == 10) or\
-                    unit in ("week", "month") and not QwState.acceptwarn:
+                if (unit == 'day' and mag == 10) or\
+                    unit in ('week', 'month') and not QwState.acceptwarn:
                     # warn about results
-                    if confirmation_prompt(f"""Warning, magnitude >= {mag} results for the\
+                    if confirmation_prompt(f'''Warning, magnitude >= {mag} results for the\
  {unit} can number in the hundreds.
+
 The --accept-warning argument can be used to bypass this prompt.
-Continue?"""):
+Choosing yes here will suppress subsequent warnings.
+
+Continue?'''):
                         QwState.acceptwarn = True
-                        print("Continuing...")
+                        print('Continuing...')
                     else:
-                        print("Aborting...")
+                        print('Aborting...')
                         sys.exit(1)
                 site = urls[f'{unit}{mag}']
         if getattr(args, f'{unit}', True):
             site = urls[f'significant_{unit}']
         if getattr(args, f'{unit}_all', True):
-            if unit in ("day", "week", "month") and not QwState.acceptwarn:
+            if unit in ('day', 'week', 'month') and not QwState.acceptwarn:
                 # warn about results
-                if confirmation_prompt(f"""Warning, all results for the {unit} can number in\
+                if confirmation_prompt(f'''Warning, all results for the {unit} can number in\
  the hundreds.
+
 The --accept-warning argument can be used to bypass this prompt.
-Continue?"""):
+Choosing yes here will suppress subsequent warnings.
+
+Continue?'''):
                     QwState.acceptwarn = True
-                    print("Continuing...")
+                    print('Continuing...')
                 else:
-                    print("Aborting...")
+                    print('Aborting...')
                     sys.exit(1)
             site = urls[f'all_{unit}']
     return site
 
+def run_custom_alarm():
+    '''execute custom subprocess triggered by alerts'''
+    try:
+        # we want this to be non-blocking
+        # pylint: disable=consider-using-with
+        subprocess.Popen(QwState.alarm)
+    except subprocess.TimeoutExpired:
+        print(f'{QwState.progname}: alarm error: command timed out', file=sys.stderr)
+        sys.exit(1)
+    except FileNotFoundError:
+        print(f'{QwState.progname}: alarm error: command not found: {QwState.alarm[0]}',\
+                file=sys.stderr)
+        sys.exit(1)
+    # broad except is the intention here
+    # pylint: disable=broad-exception-caught
+    except Exception as e:
+        print(f'{QwState.progname}: alarm error: command unexpected error: {e}', file=sys.stderr)
+        sys.exit(1)
+    QwState.alerted = True
+
 def validate_time_format(timefmt):
-    """test a strptime string format"""
+    '''test a strptime string format'''
     try:
         timestr = datetime.now().strftime(timefmt)
         datetime.strptime(timestr, timefmt)
@@ -320,19 +455,21 @@ def validate_time_format(timefmt):
         return False
 
 def main():
-    """main function to parse arguments and watch for earthquakes"""
-    sys.stdout.reconfigure(line_buffering=True) # enable line buffering
+    '''main function to parse arguments and watch for earthquakes'''
 
     parser = argparse.ArgumentParser(description=DESCRIPTION, \
             formatter_class=argparse.RawDescriptionHelpFormatter)
 
+    QwState.progname = parser.prog
     QwState.pageralerts = []
+    QwState.alarm = []
     args = init_args(parser)
     QwState.acceptwarn = args.accept_warning
     site = select_site(args)
-    process_args(parser, args)
+    process_args(args)
 
     QwState.enablecolor = args.color
+    QwState.geolink = args.geo_link
     QwState.localtime = args.localtime
     QwState.runonce = args.run_once
     if isinstance(args.magnitude, float):
@@ -355,7 +492,7 @@ def main():
             sys.stderr.close() # handle broken pipe gracefully
             raise
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     try:
         main()
     except IOError as e:
